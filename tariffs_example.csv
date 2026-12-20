@@ -1,0 +1,13 @@
+# PLACEHOLDER DATA: supplier names, plan names and every rate below are made up to show the format.
+# They are NOT real offers. Replace with the plans Uswitch quotes for your address (or run uswitch_scraper.py).
+# plan_name: copy the exact plan name from Uswitch; it is used as the label in every figure.
+# Rates in pence, including VAT (as Uswitch displays them). Leave contract_months empty for a variable plan with no term.
+# requires_ev: plan only available to EV owners. is_benchmark: always plotted as a reference (dashed), e.g. the price-cap tariff.
+supplier,plan_name,plan_type,contract_months,elec_standing_p_per_day,elec_unit_p_per_kwh,gas_standing_p_per_day,gas_unit_p_per_kwh,payment_method,requires_ev,is_benchmark,notes
+PLACEHOLDER Supplier A,PLACEHOLDER Fixed 12M v1,fixed,12,52.00,24.50,31.00,6.10,Monthly direct debit,no,no,
+PLACEHOLDER Supplier B,PLACEHOLDER Fixed 18M v1,fixed,18,48.50,25.80,29.50,6.30,Monthly direct debit,no,no,
+PLACEHOLDER Supplier C,PLACEHOLDER Fixed 24M v1,fixed,24,55.00,23.90,33.00,5.95,Monthly direct debit,no,no,
+PLACEHOLDER Supplier D,PLACEHOLDER Low Standing Charge Fix 12M,fixed,12,30.00,28.00,20.00,7.00,Monthly direct debit,no,no,
+PLACEHOLDER Supplier E,PLACEHOLDER EV Fix 12M,fixed,12,50.00,22.00,31.00,6.00,Monthly direct debit,yes,no,EV-only so filtered out when owns_ev is False
+PLACEHOLDER Supplier F,PLACEHOLDER Fix 12M Pay on Bill,fixed,12,51.00,24.00,30.00,6.00,Pay on receipt of bill,no,no,wrong payment method so filtered out
+PLACEHOLDER Price Cap,PLACEHOLDER Standard Variable,variable,,53.80,25.70,32.70,6.30,Monthly direct debit,no,yes,benchmark
