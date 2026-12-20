@@ -51,10 +51,16 @@ python uswitch_scraper.py
 ```
 
 A browser window opens on Uswitch. Fill in the form yourself. Once the results
-page is showing, the script loads every result, opens each plan's tariff
-details, saves `tariffs_uswitch.csv` and closes the browser. It is
-**untested against the live site** (checked only against a mock page), so the
-page-recognition settings at the top of the script may need adjusting. Rows
-it could not read fully are flagged in the `notes` column, and
-`energy_compare.py` refuses to run until they are filled in. Check Uswitch's
-terms of use first.
+page is showing (at least three plans visible), the script takes over by
+itself: it loads every result, opens each plan's tariff details, saves
+`tariffs_uswitch.csv` and closes the browser. **If it does not take over,
+press Enter in the terminal** while the results page is open. If it then
+still finds no plans, it saves `uswitch_diagnostics/` (page HTML, page text
+and a screenshot). Those files show what the page looks like, so the detection
+settings at the top of the script can be fixed. They may contain your address,
+so they are git-ignored.
+
+The script is **untested against the live site** (checked only against mock
+pages). Rows it could not read fully, or whose plan name had to be guessed,
+are flagged in the `notes` column. `energy_compare.py` refuses to run while a
+rate is missing. Check Uswitch's terms of use first.

@@ -3,3 +3,4 @@ tariffs_uswitch.csv
 __pycache__/
 tariffs_uswitch_page.html
 tariffs_uswitch_cards.txt
+uswitch_diagnostics/

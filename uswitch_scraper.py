@@ -5,7 +5,8 @@ How it works:
 1. A visible Chromium window opens on the Uswitch energy comparison page.
 2. You fill in the whole form yourself (address, current plan, usage,
    preferences, email). Nothing is typed for you.
-3. The script watches the page. As soon as it sees the results list, it
+3. The script watches the page. As soon as it sees the results list (or
+   when you press Enter in the terminal), it
    loads every result ("show more"), opens each plan's tariff details, reads
    the exact plan name, supplier, contract length and the four rates, writes
    the CSV and closes the browser.
@@ -31,6 +32,7 @@ from __future__ import annotations
 
 import csv
 import re
+import threading
 import time
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
@@ -46,9 +48,11 @@ from playwright.sync_api import sync_playwright
 
 START_URL = "https://www.uswitch.com/gas-electricity/"
 
-# The results page is recognised when the URL matches this pattern AND at
-# least one result card is found.
-RESULTS_URL_PATTERN = re.compile(r"result|compare|plans|tariffs", re.I)
+# The results page is recognised automatically when at least
+# MIN_CARDS_FOR_RESULTS result cards are found (the URL is no longer used, as
+# Uswitch's results URL is unknown). You can also press Enter in the terminal
+# at any time to make the script take over immediately.
+MIN_CARDS_FOR_RESULTS = 3
 
 # CSS selectors tried in order to find the result cards. Only elements whose
 # text looks like a quote (an annual or monthly price) count.
@@ -126,20 +130,23 @@ RATE_FIELDS = (
 # ---------------------------------------------------------------------------
 
 
-def split_fuels(text: str, skip_lines: int = 2) -> tuple[str, str]:
+def split_fuels(text: str) -> tuple[str, str]:
     """Split tariff-detail text into its electricity and gas sections.
 
-    A section starts at the first line beginning with "Electricity" or "Gas"
-    after the first ``skip_lines`` lines, so a supplier called "British Gas"
-    at the top of a card is not mistaken for the gas section.
+    A section starts at the word "Electricity" or "Gas" only when a standing
+    charge or unit rate follows shortly after it, so a supplier called
+    "British Gas" or a sentence mentioning gas is not mistaken for the gas
+    section. Works whether or not the sections are on separate lines.
     """
-    header_end = sum(len(ln) + 1 for ln in text.splitlines()[:skip_lines])
-    body = text[header_end:]
-    m_elec = re.search(r"^\s*electricity\b", body, re.I | re.M)
-    m_gas = re.search(r"^\s*gas\b", body, re.I | re.M)
+    # The look-ahead may not pass over the other fuel's name, so "British Gas
+    # / Electricity / Standing charge" does not count as a gas header.
+    header = (r"\b{}\b(?=(?:(?!electricity|gas)[^0-9£]){{0,60}}"
+              r"(standing\s*charge|unit\s*rate))")
+    m_elec = re.search(header.format("electricity"), text, re.I)
+    m_gas = re.search(header.format("gas"), text, re.I)
     if not m_elec or not m_gas:
-        return text, ""
-    i_elec, i_gas = m_elec.start() + header_end, m_gas.start() + header_end
+        return (text, "") if m_elec or not m_gas else ("", text)
+    i_elec, i_gas = m_elec.start(), m_gas.start()
     if i_elec < i_gas:
         return text[i_elec:i_gas], text[i_gas:]
     return text[i_elec:], text[i_gas:i_elec]
@@ -186,38 +193,106 @@ def parse_card_text(
 # ---------------------------------------------------------------------------
 
 
-def find_cards(page: Page) -> Locator | None:
-    """Return the result cards if the page currently shows any, else None."""
+# JavaScript fallback: find repeated "card" elements by page structure, not
+# by class names. A card is an element whose text contains a price and a
+# button, whose parent holds at least two siblings that look the same. The
+# matching elements are tagged with data-scrape-card so Playwright can find
+# them. The deepest such level wins, so a whole results list is not mistaken
+# for one card.
+_TAG_CARDS_JS = r"""
+(pattern) => {
+  const re = new RegExp(pattern, "i");
+  document.querySelectorAll("[data-scrape-card]")
+    .forEach(e => e.removeAttribute("data-scrape-card"));
+  const looksLikeCard = el =>
+    re.test(el.innerText || "") && el.querySelector("button, a[role=button]");
+  let best = [];
+  for (const parent of document.querySelectorAll("body *")) {
+    const kids = Array.from(parent.children).filter(looksLikeCard);
+    if (kids.length < 2) continue;
+    // Prefer more cards; on a tie prefer the deeper (smaller) cards.
+    const size = kids.reduce((n, k) => n + k.innerText.length, 0);
+    const bestSize = best.reduce((n, k) => n + k.innerText.length, 0);
+    if (kids.length > best.length ||
+        (kids.length === best.length && size < bestSize)) best = kids;
+  }
+  best.forEach(e => e.setAttribute("data-scrape-card", "1"));
+  return best.length;
+}
+"""
+
+
+def find_cards(page: Page, minimum: int = 1) -> Locator | None:
+    """Return the result cards if the page shows at least ``minimum``."""
     for selector in CARD_SELECTORS:
         try:
             cards = page.locator(selector).filter(has_text=CARD_TEXT_FILTER)
-            if cards.count():
+            if cards.count() >= minimum:
                 return cards
         except PWError:
             continue
+    try:  # structural fallback
+        if page.evaluate(_TAG_CARDS_JS, CARD_TEXT_FILTER.pattern) >= minimum:
+            return page.locator("[data-scrape-card]")
+    except PWError:
+        pass
     return None
 
 
-def wait_for_results(page: Page) -> Locator:
-    """Poll until you have reached the results page, then return its cards."""
+def save_diagnostics(page: Page, folder: Path) -> None:
+    """Save what the script can see, so the detection settings can be fixed."""
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "page.html").write_text(page.content(), encoding="utf-8")
+    (folder / "page_text.txt").write_text(
+        f"URL: {page.url}\n\n{page.inner_text('body')}", encoding="utf-8")
+    page.screenshot(path=str(folder / "page.png"), full_page=True)
+    print(f"Diagnostics saved to {folder} (page.html, page_text.txt, page.png).")
+
+
+def wait_for_results(page: Page, diag_dir: Path) -> Locator:
+    """Wait until the results are showing, or until you press Enter."""
+    pressed = threading.Event()
+
+    def wait_for_enter() -> None:
+        try:
+            input()
+        except EOFError:
+            return
+        pressed.set()
+
+    threading.Thread(target=wait_for_enter, daemon=True).start()
     print("Fill in the Uswitch form in the browser window. I will take over "
-          "automatically once the results are showing.")
+          "automatically once the results are showing.\n"
+          "If I don't, press Enter here while the results page is open.")
+
     deadline = time.monotonic() + WAIT_FOR_RESULTS_S
     while time.monotonic() < deadline:
         try:
-            if RESULTS_URL_PATTERN.search(page.url):
+            if pressed.is_set():
+                print(f"Taking over on request at {page.url}")
+                page.wait_for_load_state("networkidle", timeout=15_000)
                 cards = find_cards(page)
-                if cards is not None:
-                    # Give late-loading cards a moment, then re-query.
-                    page.wait_for_load_state("networkidle", timeout=15_000)
-                    cards = find_cards(page) or cards
-                    print(f"Results page detected ({cards.count()} cards so far).")
-                    return cards
-        except (PWError, PWTimeout):
+                if cards is None:
+                    save_diagnostics(page, diag_dir)
+                    raise RuntimeError(
+                        "No result cards found on this page. Please send the "
+                        "diagnostics folder so the selectors can be fixed.")
+                print(f"Found {cards.count()} cards.")
+                return cards
+            cards = find_cards(page, MIN_CARDS_FOR_RESULTS)
+            if cards is not None:
+                page.wait_for_load_state("networkidle", timeout=15_000)
+                cards = find_cards(page) or cards
+                print(f"Results page detected at {page.url} "
+                      f"({cards.count()} cards so far).")
+                return cards
+        except PWTimeout:
+            pass
+        except PWError:
             pass  # page mid-navigation; try again
         time.sleep(POLL_INTERVAL_S)
-    raise TimeoutError("Results page not detected; adjust RESULTS_URL_PATTERN "
-                       "or CARD_SELECTORS at the top of uswitch_scraper.py.")
+    raise TimeoutError("Results page not detected. Run again and press Enter "
+                       "on the results page to take over manually.")
 
 
 def load_all_results(page: Page) -> None:
@@ -259,6 +334,26 @@ def first_text(card: Locator, selectors: list[str], attribute: str | None = None
     return ""
 
 
+PLAN_WORDS = re.compile(
+    r"fix|flex|variable|tracker|tariff|saver|deal|\b\d{1,2}\s*m(onths?)?\b|v\d", re.I)
+NOT_A_NAME = re.compile(r"£|per (year|month|day|kwh)|details|select|switch|view|"
+                        r"cheapest|recommended|exit fee", re.I)
+
+
+def guess_name_lines(text: str) -> tuple[str, str]:
+    """Fallback (supplier, plan name) from a card's text when no selector hit.
+
+    Supplier: the first short line that is not a price or button label.
+    Plan name: the first such line that looks like a tariff name.
+    """
+    lines = [ln.strip() for ln in text.splitlines()
+             if ln.strip() and len(ln.strip()) <= 80 and not NOT_A_NAME.search(ln)]
+    supplier = lines[0] if lines else ""
+    plan = next((ln for ln in lines[1:] if PLAN_WORDS.search(ln)),
+                lines[1] if len(lines) > 1 else "")
+    return supplier, plan
+
+
 def read_card(card: Locator, payment_method: str) -> tuple[ScrapedTariff, str]:
     """Open a card's details and parse it. Returns the row and the raw text."""
     open_details(card)
@@ -267,7 +362,12 @@ def read_card(card: Locator, payment_method: str) -> tuple[ScrapedTariff, str]:
     supplier = (first_text(card, SUPPLIER_SELECTORS)
                 or first_text(card, [SUPPLIER_LOGO_SELECTOR], attribute="alt"))
     supplier = re.sub(r"\s*logo$", "", supplier, flags=re.I)
-    return parse_card_text(text, plan_name, supplier, payment_method), text
+    guessed_supplier, guessed_plan = guess_name_lines(text)
+    row = parse_card_text(text, plan_name or guessed_plan,
+                          supplier or guessed_supplier, payment_method)
+    if not plan_name and guessed_plan:
+        row.notes = "; ".join(filter(None, [row.notes, "CHECK: plan name guessed"]))
+    return row, text
 
 
 # ---------------------------------------------------------------------------
@@ -279,6 +379,7 @@ def scrape_uswitch(payment_method: str, output_csv: Path) -> list[ScrapedTariff]
     """Open Uswitch, wait for you to reach the results, scrape, save, close."""
     debug_html = output_csv.with_name(output_csv.stem + "_page.html")
     debug_text = output_csv.with_name(output_csv.stem + "_cards.txt")
+    diag_dir = output_csv.with_name("uswitch_diagnostics")
     rows: list[ScrapedTariff] = []
 
     with sync_playwright() as pw:
@@ -286,7 +387,7 @@ def scrape_uswitch(payment_method: str, output_csv: Path) -> list[ScrapedTariff]
         try:
             page = browser.new_page(viewport={"width": 1280, "height": 900})
             page.goto(START_URL)
-            cards = wait_for_results(page)
+            cards = wait_for_results(page, diag_dir)
             load_all_results(page)
             cards = find_cards(page) or cards
 
@@ -300,8 +401,16 @@ def scrape_uswitch(payment_method: str, output_csv: Path) -> list[ScrapedTariff]
         finally:
             browser.close()  # always close the website, even on an error
 
-    # Drop duplicates (the same plan can appear in more than one list).
-    unique = list({(r.supplier, r.plan_name): r for r in rows}.values())
+    # Drop duplicates (the same plan can appear in more than one list), but
+    # never merge rows whose name could not be read.
+    unique: list[ScrapedTariff] = []
+    seen: set[tuple[str, str]] = set()
+    for r in rows:
+        key = (r.supplier, r.plan_name)
+        if r.plan_name and key in seen:
+            continue
+        seen.add(key)
+        unique.append(r)
     with output_csv.open("w", newline="", encoding="utf-8") as fh:
         writer = csv.DictWriter(fh, fieldnames=[f.name for f in fields(ScrapedTariff)])
         writer.writeheader()
